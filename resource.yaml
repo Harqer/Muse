@@ -1,0 +1,10 @@
+name: k8s-aws-resource
+provider: AWS
+compute_stack: K8S
+region: us-west-2
+object_storage:
+  bucket_name: s3://my-anyscale-bucket
+kubernetes_config:
+  anyscale_operator_iam_identity: arn:aws:iam::123456789012:role/eks-node-role # <-- Update this with your actual IAM role ARN
+  zones:
+  - us-west-2a

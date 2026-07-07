@@ -1,0 +1,9 @@
+torch
+torchaudio
+ray[train]==2.40.0
+transformers
+peft
+accelerate
+numpy
+huggingface_hub
+openai-whisper

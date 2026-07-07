@@ -1,0 +1,1973 @@
+=== ray_examples/04c_Intro_Ray_Data_Unstructured.ipynb ===
+import subprocess
+import torch
+
+import matplotlib.pyplot as plt
+import numpy as np
+from torchvision.transforms import Compose, ToTensor, Normalize
+
+import ray
+
+---
+
+# Here is our dataset it contains 50 images per class
+!aws s3 ls s3://anyscale-public-materials/ray-ai-libraries/mnist/50_per_index/
+
+---
+
+ds = ray.data.read_images("s3://anyscale-public-materials/ray-ai-libraries/mnist/50_per_index/", include_paths=True)
+type(ds)
+
+---
+
+batch = ds.take_batch(batch_size=3)
+batch
+
+---
+
+img = batch["image"][0]
+title = batch["path"][0]
+
+plt.title(title)
+plt.axis("off")
+plt.imshow(img, cmap='gray')
+
+---
+
+def normalize(batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    transform = Compose([ToTensor(), Normalize((0.5,), (0.5,))])
+    batch["image"] = [transform(image) for image in batch["image"]]
+    return batch
+
+---
+
+ds_normalized = ds.map_batches(normalize)
+
+---
+
+ds_normalized = ds.map_batches(normalize, batch_size=32)
+
+---
+
+ds_normalized = ds.map_batches(normalize, batch_size=32, num_cpus=1, memory=100 * 1024**2)
+
+---
+
+concurrency_limit = 10  # Don't schedule more than 10 tasks at a time
+
+ds_normalized = ds.map_batches(
+    normalize,
+    batch_size=32,
+    num_cpus=1,
+    memory=100 * 1024**2,
+    concurrency=concurrency_limit,
+)
+
+---
+
+normalized_batch = ds_normalized.take_batch(batch_size=10)
+
+---
+
+for image in normalized_batch["image"]:
+    assert image.shape == (1, 28, 28) # channel, height, width
+    assert image.min() >= -1 and image.max() <= 1 # normalized to [-1, 1]
+
+---
+
+# Write your solution here
+
+---
+
+device = "cpu" # or "cpu" if you want to run it locally on CPU
+class MNISTClassifier:
+    def __init__(self, remote_path: str, local_path: str):
+        subprocess.run(f"aws s3 cp --no-sign-request {remote_path} {local_path}", shell=True, check=True)
+
+        self.model = torch.jit.load(local_path).to(device).eval()
+
+
+    def __call__(self, batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        images = torch.tensor(batch["image"]).float().to(device)
+
+        with torch.no_grad():
+            logits = self.model(images).cpu().numpy()
+
+        batch["predicted_label"] = np.argmax(logits, axis=1)
+        return batch
+
+---
+
+storage_folder = 'mnt/cluster_storage'  # Modify this path to your local folder if it runs on your local environment
+local_path = f"{storage_folder}/model.pt"
+
+mnist_classifier_args = {
+    "remote_path": "s3://anyscale-public-materials/ray-ai-libraries/mnist/model/model.pt",
+    "local_path": local_path,
+}
+
+ds_preds = ds_normalized.map_batches(
+    MNISTClassifier,
+    fn_constructor_kwargs=mnist_classifier_args,
+    num_gpus= 1 if device == 'cuda' else None,  # Use GPU if available
+    concurrency=3,
+    batch_size=100,
+)
+
+---
+
+ds_preds = ds_normalized.map_batches(
+    MNISTClassifier,
+    fn_constructor_kwargs=mnist_classifier_args,
+    num_gpus= 1 if device == 'cuda' else None,  # Use GPU if available
+    concurrency=3,
+    batch_size=100,
+    resources={"accelerator_type:T4": 0.0001},
+)
+
+---
+
+ds_preds = ds_normalized.map_batches(
+    MNISTClassifier,
+    fn_constructor_kwargs=mnist_classifier_args,
+    num_gpus= 1 if device == 'cuda' else None,  # Use GPU if available
+    concurrency=(1, 4),  # Autoscale pool based on blocks, resources and limits
+    batch_size=100,
+    #resources={"accelerator_type:T4": 0.0001}, # Optional if you run it locally
+)
+
+---
+
+batch_preds = ds_preds.take_batch(100)
+batch_preds
+
+---
+
+ds_preds.materialize()
+
+---
+
+def add_label(batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    batch["ground_truth_label"] = [int(path.split("/")[-2]) for path in batch["path"]]
+    return batch
+
+def compute_accuracy(group: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    return {
+        "accuracy": [np.mean(group["predicted_label"] == group["ground_truth_label"])],
+        "ground_truth_label": group["ground_truth_label"][:1],
+    }
+
+---
+
+ds_preds.map_batches(add_label).groupby("ground_truth_label").map_groups(compute_accuracy).to_pandas()
+
+---
+
+ds_preds.map_batches(add_label).map_batches(compute_accuracy).mean(on="accuracy")
+
+---
+
+ray.data.read_images("s3://anyscale-public-materials/ray-ai-libraries/mnist/50_per_index/", shuffle="files")
+
+---
+
+ds_randomized_blocks = ds_preds.randomize_block_order()
+ds_randomized_blocks.materialize()
+
+---
+
+ds_randomized_rows = ds_preds.random_shuffle()
+ds_randomized_rows.materialize()
+
+---
+
+local_pred_folder = f"{storage_folder}/mnist_preds" # Change this to your local path if needed
+ds_preds.write_parquet(local_pred_folder)
+
+---
+
+# Run this cell for file cleanup 
+!rm -rf {storage_folder}/mnist_preds
+!rm {storage_folder}/model.pt
+
+---
+
+=== ray_examples/01_Intro_Ray_AI_Libs_Overview.ipynb ===
+# (Optional): If you get an XGBoostError at import, you might have to `brew install libomp` before importing xgboost again
+!brew install libomp
+
+---
+
+import asyncio
+import fastapi
+import pandas as pd
+import requests
+# macos: If you get an XGBoostError at import, you might have to `brew install libomp` before importing xgboost again
+import xgboost
+from pydantic import BaseModel
+from sklearn.model_selection import train_test_split
+
+import ray
+import ray.tune
+import ray.train
+from ray.train.xgboost import XGBoostTrainer as RayTrainXGBoostTrainer
+from ray.train import RunConfig
+import ray.data
+import ray.serve
+
+---
+
+features = [
+    "passenger_count", 
+    "trip_distance",
+    "fare_amount",
+    "tolls_amount",
+]
+
+label_column = "tip_amount"
+
+---
+
+def load_data():
+    path = "s3://anyscale-public-materials/nyc-taxi-cab/yellow_tripdata_2021-03.parquet"
+    df = pd.read_parquet(path, columns=features + [label_column])
+    X_train, X_test, y_train, y_test = train_test_split(
+        df[features], df[label_column], test_size=0.2, random_state=42
+    )
+    dtrain = xgboost.DMatrix(X_train, label=y_train)
+    dtest = xgboost.DMatrix(X_test, label=y_test)
+    return dtrain, dtest
+
+---
+
+storage_folder = "/mnt/cluster_storage/" # Modify this path to your local folder if it runs on your local environment
+
+---
+
+from pathlib import Path
+model_path = Path(storage_folder) / "model.ubj"
+
+def my_xgboost_func(params):    
+    evals_result = {}
+    dtrain, dtest = load_data()
+    bst = xgboost.train(
+        params, 
+        dtrain, 
+        num_boost_round=10, 
+        evals=[(dtest, "eval")], 
+        evals_result=evals_result,
+    )
+    # Use Path
+    bst.save_model(model_path)
+    print(f"{evals_result['eval']}")
+    return {"eval-rmse": evals_result["eval"]["rmse"][-1]}
+
+params = {
+    "objective": "reg:squarederror",
+    "eval_metric": "rmse",
+    "tree_method": "hist",
+    "max_depth": 6,
+    "eta": 0.1,
+}
+my_xgboost_func(params)
+
+---
+
+tuner = ray.tune.Tuner(  # Create a tuner
+    my_xgboost_func,  # Pass it the training function which Ray Tune calls Trainable.
+    param_space={  # Pass it the parameter space to search over
+        "objective": "reg:squarederror",
+        "eval_metric": "rmse",
+        "tree_method": "hist",
+        "max_depth": 6,
+        "eta": ray.tune.uniform(0.01, 0.3),
+    },
+    run_config=RunConfig(storage_path=storage_folder),
+    tune_config=ray.tune.TuneConfig(  # Tell it which metric to tune
+        metric="eval-rmse",
+        mode="min",
+        num_samples=10,
+    ),
+)
+
+results = tuner.fit()  # Run the tuning job
+print(results.get_best_result().config)  # Get back the best hyperparameters
+
+---
+
+def load_data():
+    # find out which training worker is running this code
+    train_ctx = ray.train.get_context()
+    worker_rank = train_ctx.get_world_rank()
+    print(f"Loading data for worker {worker_rank}...")
+
+    # build path based on training worker rank
+    month = (worker_rank + 1) % 12
+    year = 2021 + (worker_rank + 1) // 12
+    path = f"s3://anyscale-public-materials/nyc-taxi-cab/yellow_tripdata_{year}-{month:02}.parquet"
+
+    # same as before
+    df = pd.read_parquet(path, columns=features + [label_column])
+    X_train, X_test, y_train, y_test = train_test_split(
+        df[features], df[label_column], test_size=0.2, random_state=42
+    )
+    dtrain = xgboost.DMatrix(X_train, label=y_train)
+    dtest = xgboost.DMatrix(X_test, label=y_test)
+    return dtrain, dtest
+
+---
+
+trainer = RayTrainXGBoostTrainer(  # Create a trainer
+    my_xgboost_func,  # Pass it the training function
+    scaling_config=ray.train.ScalingConfig(
+        num_workers=2, use_gpu=False
+    ),  # Define how many training workers
+    train_loop_config=params,  # Pass it the hyperparameters
+)
+
+trainer.fit()  # Run the training job
+
+---
+
+app = fastapi.FastAPI()
+
+class Payload(BaseModel):
+    passenger_count: int
+    trip_distance: float
+    fare_amount: float
+    tolls_amount: float
+
+
+@ray.serve.deployment
+@ray.serve.ingress(app)
+class Ensemble:
+    def __init__(self, model1, model2):
+        self.model1 = model1
+        self.model2 = model2
+
+    @app.post("/predict")
+    async def predict(self, data: Payload) -> dict:
+        model1_prediction, model2_prediction = await asyncio.gather(
+            self.model1.predict.remote([data.model_dump()]),
+            self.model2.predict.remote([data.model_dump()]),
+        )
+        out = {"prediction": float(model1_prediction + model2_prediction) / 2}
+        return out
+
+
+@ray.serve.deployment
+class Model:
+    def __init__(self, path: str):
+        self._model = xgboost.Booster()
+        self._model.load_model(path)
+
+    def predict(self, data: list[dict]) -> list[float]:
+        # Make prediction
+        dmatrix = xgboost.DMatrix(pd.DataFrame(data))
+        model_prediction = self._model.predict(dmatrix)
+        return model_prediction
+
+
+# Run the deployment
+handle = ray.serve.run(
+    Ensemble.bind(
+        model1=Model.bind(model_path),
+        model2=Model.bind(model_path),
+    ),
+    route_prefix="/ensemble"
+)
+
+---
+
+requests.post(
+    "http://localhost:8000/ensemble/predict",
+    json={  # Use json parameter instead of params
+        "passenger_count": 1,
+        "trip_distance": 2.5,
+        "fare_amount": 10.0,
+        "tolls_amount": 0.5,
+    },
+).json()
+
+---
+
+class OfflinePredictor:
+    def __init__(self):
+        # Load expensive state
+        self._model = xgboost.Booster()
+        self._model.load_model(model_path)
+
+    def predict(self, data: list[dict]) -> list[float]:
+        # Make prediction in batch
+        dmatrix = xgboost.DMatrix(pd.DataFrame(data))
+        model_prediction = self._model.predict(dmatrix)
+        return model_prediction
+
+    def __call__(self, batch: dict) -> dict:
+        batch["predictions"] = self.predict(batch)
+        return batch
+
+
+# Apply the predictor to the validation dataset
+prediction_pipeline = (
+    ray.data.read_parquet(
+        "s3://anyscale-public-materials/nyc-taxi-cab/yellow_tripdata_2021-03.parquet"
+    )
+    .select_columns(features)
+    .map_batches(OfflinePredictor, concurrency=(2, 10))
+)
+
+---
+
+prediction_pipeline.write_parquet("./xgboost_predictions") #update this to your local path if runs on your local
+
+---
+
+!ls {storage_folder}/xgboost_predictions/
+
+---
+
+# Run this cell for file cleanup 
+!rm -rf {storage_folder}/xgboost_predictions/
+!rm {model_path}
+
+---
+
+=== ray_examples/05_Intro_Ray_Serve_PyTorch.ipynb ===
+import subprocess
+from typing import Any
+
+import json
+import numpy as np
+import requests
+import torch
+from ray import serve
+from starlette.requests import Request
+
+---
+
+class MNISTClassifier:
+    def __init__(self, remote_path: str, local_path: str, device: str):
+        subprocess.run(f"aws s3 cp {remote_path} {local_path} --no-sign-request", shell=True, check=True)
+        
+        self.device = device
+        self.model = torch.jit.load(local_path).to(device).eval()
+
+    def __call__(self, batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        return self.predict(batch)
+    
+    def predict(self, batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        images = torch.tensor(batch["image"]).float().to(self.device)
+
+        with torch.no_grad():
+            logits = self.model(images).cpu().numpy()
+
+        batch["predicted_label"] = np.argmax(logits, axis=1)
+        return batch
+
+---
+
+storage_folder = '/mnt/cluster_storage'  # Modify this path to your local folder if it runs on your local environment
+model_path = f"{storage_folder}/model.pt" # Use your local path
+classifier = MNISTClassifier(remote_path="s3://anyscale-public-materials/ray-ai-libraries/mnist/model/model.pt", local_path=model_path, device="cpu")
+
+---
+
+output = classifier({"image": np.random.rand(1, 1, 28, 28).astype(np.float32)})  # Example input (B, C, H, W)
+output["predicted_label"]  # Should be a numpy array with the predicted label
+
+---
+
+@serve.deployment() # this is the decorator to add
+class OnlineMNISTClassifier:
+    # same code as MNISTClassifier.__init__
+    def __init__(self, remote_path: str, local_path: str, device: str):
+        subprocess.run(f"aws s3 cp {remote_path} {local_path} --no-sign-request", shell=True, check=True)
+        
+        self.device = device
+        self.model = torch.jit.load(local_path).to(device).eval()
+
+    async def __call__(self, request: Request) -> dict[str, Any]:  # __call__ now takes a Request object
+        batch = json.loads(await request.json()) # we will need to parse the JSON body of the request
+        return await self.predict(batch)
+    
+    # same code as MNISTClassifier.predict
+    async def predict(self, batch: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        images = torch.tensor(batch["image"]).float().to(self.device)
+
+        with torch.no_grad():
+            logits = self.model(images).cpu().numpy()
+
+        batch["predicted_label"] = np.argmax(logits, axis=1)
+        return batch
+
+---
+
+OnlineMNISTClassifier
+
+---
+
+model_path = f"{storage_folder}/model.pt" # Use your local path
+mnist_app = OnlineMNISTClassifier.bind(remote_path="s3://anyscale-public-materials/ray-ai-libraries/mnist/model/model.pt", local_path=model_path, device="cpu")
+mnist_app
+
+---
+
+mnist_app_handle = serve.run(mnist_app, name='mnist_classifier', blocking=False)
+mnist_app_handle
+
+---
+
+images = np.random.rand(2, 1, 28, 28).tolist()
+json_request = json.dumps({"image": images})
+response = requests.post("http://localhost:8000/", json=json_request)
+response.json()["predicted_label"]
+
+---
+
+batch = {"image": np.random.rand(10, 1, 28, 28)}
+response = await mnist_app_handle.predict.remote(batch)
+response["predicted_label"]
+
+---
+
+# run the app with default config
+!cd intro/ && serve run main:mnist_app --non-blocking --name app1
+
+---
+
+# build and optionally customize config
+!cd intro/ && serve build -o config.yaml main:mnist_app 
+
+---
+
+# update the running app
+!cd intro/ && serve run config.yaml --non-blocking
+
+---
+
+!cd intro/ && serve run app_builder:build_app --non-blocking --name app1 device=cpu
+
+---
+
+# Run this cell for file cleanup 
+!rm {storage_folder}/model.pt
+
+---
+
+=== ray_examples/01_02_03_intro_to_ray_train.ipynb ===
+# 01. Imports
+
+# --- Standard library: file IO, paths, timestamps, temp dirs, cleanup ---
+import csv            # Simple CSV logging for metrics in single-GPU section
+import datetime       # Timestamps for run directories / filenames
+import os             # Filesystem utilities (paths, env vars)
+import tempfile       # Ephemeral dirs for checkpoint staging with ray.train.report()
+import shutil         # Cleanup of artifacts (later cells)
+import gc             # Manual garbage collection to cleanup after inference
+
+from pathlib import Path  # Convenient, cross-platform path handling
+
+# --- Visualization & data wrangling ---
+import matplotlib.pyplot as plt  # Plot sample digits and metrics curves
+from PIL import Image            # Image utilities for inspection/debug
+import numpy as np               # Numeric helpers (random sampling, arrays)
+import pandas as pd              # Read metrics.csv into a DataFrame
+
+# --- PyTorch & TorchVision (model + dataset) ---
+import torch
+from torch.nn import CrossEntropyLoss      # Classification loss for MNIST
+from torch.optim import Adam               # Optimizer
+from torchvision.models import resnet18    # Baseline CNN (we’ll adapt for 1-channel input)
+from torchvision.datasets import MNIST     # Dataset
+from torchvision.transforms import ToTensor, Normalize, Compose  # Preprocessing pipeline
+
+# --- Ray Train (distributed orchestration) ---
+import ray
+from ray.train import ScalingConfig, RunConfig      # Configure scale and storage
+from ray.train.torch import TorchTrainer            # Multi-GPU PyTorch trainer (DDP/FSDP)
+
+
+---
+
+# 02. Download MNIST Dataset  
+
+dataset = MNIST(root="/mnt/cluster_storage/data", train=True, download=True)
+
+---
+
+# 03. Visualize Sample Digits
+
+# Create a square figure for plotting 9 samples (3x3 grid)
+figure = plt.figure(figsize=(8, 8))
+cols, rows = 3, 3
+
+# Loop through grid slots and plot a random digit each time
+for i in range(1, cols * rows + 1):
+    # Randomly select an index from the dataset
+    sample_idx = np.random.randint(0, len(dataset.data))
+    img, label = dataset[sample_idx]  # image (PIL) and its digit label
+    
+    # Add subplot to the figure
+    figure.add_subplot(rows, cols, i)
+    plt.title(label)         # show the digit label above each subplot
+    plt.axis("off")          # remove axes for cleaner visualization
+    plt.imshow(img, cmap="gray")  # display as grayscale image
+
+---
+
+# 04. Define ResNet-18 Model for MNIST
+
+def build_resnet18():
+    # Start with a torchvision ResNet-18 backbone
+    # Set num_classes=10 since MNIST has digits 0–9
+    model = resnet18(num_classes=10)
+
+    # Override the first convolution layer:
+    # - Default expects 3 channels (RGB images)
+    # - MNIST is grayscale → only 1 channel
+    # - Keep kernel size/stride/padding consistent with original ResNet
+    model.conv1 = torch.nn.Conv2d(
+        in_channels=1,   # input = grayscale
+        out_channels=64, # number of filters remains the same as original ResNet
+        kernel_size=(7, 7),
+        stride=(2, 2),
+        padding=(3, 3),
+        bias=False,
+    )
+
+    # Return the customized ResNet-18
+    return model
+
+---
+
+# 05. Define the Ray Train per-worker training loop
+
+def train_loop_ray_train(config: dict):  # pass in hyperparameters in config
+    # config holds hyperparameters passed from TorchTrainer (e.g. num_epochs, global_batch_size)
+
+    # Define loss function for MNIST classification
+    criterion = CrossEntropyLoss()
+
+    # Build and prepare the model for distributed training.
+    # load_model_ray_train() calls ray.train.torch.prepare_model()
+    # → moves model to GPU and wraps it in DistributedDataParallel (DDP).
+    model = load_model_ray_train()
+
+    # Standard optimizer (learning rate fixed for demo)
+    optimizer = Adam(model.parameters(), lr=1e-5)
+
+    # Calculate the batch size for each worker
+    global_batch_size = config["global_batch_size"]
+    world_size = ray.train.get_context().get_world_size()  # total # of workers in the job
+    batch_size = global_batch_size // world_size  # split global batch evenly
+    print(f"{world_size=}\n{batch_size=}")
+
+    # Wrap DataLoader with prepare_data_loader()
+    # → applies DistributedSampler (shards data across workers)
+    # → ensures batches are automatically moved to correct device
+    data_loader = build_data_loader_ray_train(batch_size=batch_size)
+
+    # ----------------------- Training loop ----------------------- #
+    for epoch in range(config["num_epochs"]):
+
+        # Ensure each worker shuffles its shard differently every epoch
+        data_loader.sampler.set_epoch(epoch)
+
+        # Iterate over batches (sharded across workers)
+        for images, labels in data_loader:
+            outputs = model(images)            # forward pass
+            loss = criterion(outputs, labels)  # compute loss
+            optimizer.zero_grad()              # reset gradients
+
+            loss.backward()   # backward pass (grads averaged across workers via DDP)
+            optimizer.step()  # update model weights
+
+        # After each epoch: report loss and log metrics
+        metrics = print_metrics_ray_train(loss, epoch)
+
+        # Save checkpoint (only rank-0 worker persists the model)
+        save_checkpoint_and_metrics_ray_train(model, metrics)
+
+---
+
+# 06. Define the configuration dictionary passed into the training loop
+
+# train_loop_config is provided to TorchTrainer and injected into
+# train_loop_ray_train(config) as the "config" argument.
+# → Any values defined here are accessible inside the training loop.
+
+train_loop_config = {
+    "num_epochs": 2,           # Number of full passes through the dataset
+    "global_batch_size": 128   # Effective batch size across ALL workers
+                               # (Ray will split this evenly per worker, e.g.
+                               # with 8 workers → 16 samples/worker/step)
+}
+
+
+---
+
+# 07. Configure the scaling of the training job
+
+# ScalingConfig defines how many parallel training workers Ray should launch
+# and whether each worker should be assigned a GPU or CPU.
+# → Each worker runs train_loop_ray_train(config) independently,
+#    with Ray handling synchronization via DDP under the hood.
+
+scaling_config = ScalingConfig(
+    num_workers=8,   # Launch 8 training workers (1 process per worker)
+    use_gpu=True     # Allocate 1 GPU to each worker
+)
+
+---
+
+# 08. Build and prepare the model for Ray Train
+
+def load_model_ray_train() -> torch.nn.Module:
+    model = build_resnet18()
+    # prepare_model() → move to correct device + wrap in DDP automatically
+    model = ray.train.torch.prepare_model(model)
+    return model
+
+
+---
+
+# 09. Build a Ray Train–ready DataLoader for MNIST
+
+def build_data_loader_ray_train(batch_size: int) -> torch.utils.data.DataLoader:
+    # Define preprocessing: convert to tensor + normalize pixel values
+    transform = Compose([ToTensor(), Normalize((0.5,), (0.5,))])
+    # Load the MNIST training set from persistent cluster storage
+    train_data = MNIST(
+        root="/mnt/cluster_storage/data",
+        train=True,
+        download=True,
+        transform=transform,
+    )
+
+    # Standard PyTorch DataLoader (batching, shuffling, drop last incomplete batch)
+    train_loader = torch.utils.data.DataLoader(train_data, batch_size=batch_size, shuffle=True, drop_last=True)
+
+    # prepare_data_loader():
+    # - Adds a DistributedSampler when using multiple workers
+    # - Moves batches to the correct device automatically
+    train_loader = ray.train.torch.prepare_data_loader(train_loader)
+    
+    return train_loader
+
+---
+
+# 10. Report training metrics from each worker
+
+def print_metrics_ray_train(loss: torch.Tensor, epoch: int) -> None:
+    metrics = {"loss": loss.item(), "epoch": epoch}  
+    world_rank = ray.train.get_context().get_world_rank() # report from all workers
+    print(f"{metrics=} {world_rank=}")
+    return metrics
+
+---
+
+# 11. Save checkpoint and report metrics with Ray Train
+
+def save_checkpoint_and_metrics_ray_train(model: torch.nn.Module, metrics: dict[str, float]) -> None:
+    # Create a temporary directory to stage checkpoint files
+    with tempfile.TemporaryDirectory() as temp_checkpoint_dir:
+        # Save the model weights.
+        # Note: under DDP the model is wrapped in DistributedDataParallel,
+        # so we unwrap it with `.module` before calling state_dict().        
+        torch.save(
+            model.module.state_dict(),  # note the `.module` to unwrap the DistributedDataParallel
+            os.path.join(temp_checkpoint_dir, "model.pt"),
+        )
+        
+        # Report metrics and attach a checkpoint to Ray Train.
+        # → metrics are logged centrally
+        # → checkpoint allows resuming training or running inference later
+        ray.train.report(
+            metrics,
+            checkpoint=ray.train.Checkpoint.from_directory(temp_checkpoint_dir),
+        )
+
+---
+
+# 12. Save checkpoint only from the rank-0 worker
+
+def save_checkpoint_and_metrics_ray_train(model: torch.nn.Module, metrics: dict[str, float]) -> None:
+    with tempfile.TemporaryDirectory() as temp_checkpoint_dir:
+        checkpoint = None
+
+        # Only the rank-0 worker writes the checkpoint file
+        if ray.train.get_context().get_world_rank() == 0:
+            torch.save(
+                model.module.state_dict(),  # unwrap DDP before saving
+                os.path.join(temp_checkpoint_dir, "model.pt"),
+            )
+            checkpoint = ray.train.Checkpoint.from_directory(temp_checkpoint_dir)
+
+        # All workers still call ray.train.report()
+        # → keeps training loop synchronized
+        # → metrics are logged from each worker
+        # → only rank-0 attaches a checkpoint
+        ray.train.report(
+            metrics,
+            checkpoint=checkpoint,
+        )
+
+
+---
+
+# 13. Configure persistent storage and run name
+
+storage_path = "/mnt/cluster_storage/training/"
+run_config = RunConfig(
+    storage_path=storage_path,         # where to store checkpoints/logs
+    name="distributed-mnist-resnet18"  # identifier for this run
+)
+
+---
+
+# 14. Set up the TorchTrainer
+
+trainer = TorchTrainer(
+    train_loop_ray_train,          # training loop to run on each worker
+    scaling_config=scaling_config, # number of workers and resource config
+    run_config=run_config,         # storage path + run name for artifacts
+    train_loop_config=train_loop_config,  # hyperparameters passed to the loop
+)
+
+---
+
+# 15. Launch distributed training
+
+# trainer.fit() starts the training job:
+# - Spawns workers according to scaling_config
+# - Runs train_loop_ray_train() on each worker
+# - Collects metrics and checkpoints into result
+result = trainer.fit()
+
+---
+
+# 16. Show the training results  
+
+result  # contains metrics, checkpoints, and run history
+
+---
+
+# 17. Display the full metrics history as a pandas DataFrame
+
+result.metrics_dataframe
+
+---
+
+# 18. Define a Ray actor to load the trained model and run inference
+
+@ray.remote(num_gpus=1)  # allocate 1 GPU to this actor
+class ModelWorker:
+    def __init__(self, checkpoint):
+        # Load model weights from the Ray checkpoint (on CPU first)
+        with checkpoint.as_directory() as ckpt_dir:
+            model_path = os.path.join(ckpt_dir, "model.pt")
+            state_dict = torch.load(
+                model_path,
+                map_location=torch.device("cpu"),
+                weights_only=True,
+            )
+        # Rebuild the model, load weights, move to GPU, and set to eval mode
+        self.model = build_resnet18()
+        self.model.load_state_dict(state_dict)
+        self.model.to("cuda")
+        self.model.eval()
+
+    @torch.inference_mode()  # disable autograd for faster inference
+    def predict(self, batch):
+        """
+        batch: torch.Tensor or numpy array with shape [B,C,H,W] or [C,H,W]
+        returns: list[int] predicted class indices
+        """
+        x = torch.as_tensor(batch)
+        if x.ndim == 3:          # single image → add batch dimension
+            x = x.unsqueeze(0)   # shape becomes [1,C,H,W]
+        x = x.to("cuda", non_blocking=True)
+
+        logits = self.model(x)
+        preds = torch.argmax(logits, dim=1)
+        return preds.detach().cpu().tolist()
+
+# Create a fresh actor instance (avoid naming conflicts)
+worker = ModelWorker.remote(result.checkpoint)
+
+---
+
+# 19. CPU preprocessing + GPU inference via Ray actor
+
+to_tensor = ToTensor()
+
+def normalize_cpu(img):
+    # Convert image (PIL) to tensor on CPU → shape [C,H,W]
+    t = to_tensor(img)                # [C,H,W] on CPU
+    C = t.shape[0]
+    # Apply channel-wise normalization (grayscale vs RGB)
+    if C == 3:
+        norm = Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+    else:
+        norm = Normalize((0.5,), (0.5,))
+    return norm(t)
+
+figure = plt.figure(figsize=(8, 8))
+cols, rows = 3, 3
+
+# Plot a 3x3 grid of random MNIST samples with predictions
+for i in range(1, cols * rows + 1):
+    idx = np.random.randint(0, len(dataset))
+    img, label = dataset[idx]
+
+    # Preprocess on CPU, add batch dim → [1,C,H,W]
+    x = normalize_cpu(img).unsqueeze(0)    
+
+    # Run inference on GPU via Ray actor, fetch result   
+    pred = ray.get(worker.predict.remote(x))[0]  # int
+    
+    # Plot image with true label and predicted label
+    figure.add_subplot(rows, cols, i)
+    plt.title(f"label: {label}; pred: {int(pred)}")
+    plt.axis("off")
+    arr = np.array(img)
+    plt.imshow(arr, cmap="gray" if arr.ndim == 2 else None)
+
+plt.tight_layout()
+plt.show()
+
+---
+
+# 20.
+
+# stop the actor process and free its GPU
+ray.kill(worker, no_restart=True)     
+
+# drop local references so nothing pins it
+del worker
+
+# Forcing garbage collection is optional:
+# - Cluster resources are already freed by ray.kill()
+# - Python will clean up the local handle eventually
+# - gc.collect() is usually unnecessary unless debugging memory issues
+gc.collect()
+
+---
+
+# 01. Training loop using Ray Data
+
+def train_loop_ray_train_ray_data(config: dict):
+    # Same as before: define loss, model, optimizer
+    criterion = CrossEntropyLoss()
+    model = load_model_ray_train()
+    optimizer = Adam(model.parameters(), lr=1e-3)
+    
+    # Different: build data loader from Ray Data instead of PyTorch DataLoader
+    global_batch_size = config["global_batch_size"]
+    batch_size = global_batch_size // ray.train.get_context().get_world_size()
+    data_loader = build_data_loader_ray_train_ray_data(batch_size=batch_size) 
+    
+    # Same: loop over epochs
+    for epoch in range(config["num_epochs"]):
+        # Different: no sampler.set_epoch(), Ray Data handles shuffling internally
+
+        # Different: batches are dicts {"image": ..., "label": ...} not tuples
+        for batch in data_loader: 
+            outputs = model(batch["image"])
+            loss = criterion(outputs, batch["label"])
+            optimizer.zero_grad()
+            loss.backward() 
+            optimizer.step()
+
+        # Same: report metrics and save checkpoint each epoch
+        metrics = print_metrics_ray_train(loss, epoch)
+        save_checkpoint_and_metrics_ray_train(model, metrics)
+
+---
+
+# 02. Build a Ray Data–backed data loader
+
+def build_data_loader_ray_train_ray_data(batch_size: int, prefetch_batches: int = 2):
+
+    # Different: instead of creating a PyTorch DataLoader,
+    # fetch the training dataset shard for this worker
+    dataset_iterator = ray.train.get_dataset_shard("train")
+
+    # Convert the shard into a PyTorch-style iterator
+    # - Returns dict batches: {"image": ..., "label": ...}
+    # - prefetch_batches controls pipeline buffering
+    data_loader = dataset_iterator.iter_torch_batches(
+        batch_size=batch_size, prefetch_batches=prefetch_batches
+    )
+    
+    return data_loader
+
+---
+
+# 03. Convert MNIST dataset into Parquet for Ray Data
+
+# Build a DataFrame with image arrays and labels
+df = pd.DataFrame({
+    "image": dataset.data.tolist(),   # raw image pixels (as lists)
+    "label": dataset.targets          # digit labels 0–9
+})
+
+# Persist the dataset in Parquet format (columnar, efficient for Ray Data)
+df.to_parquet("/mnt/cluster_storage/cifar10.parquet")
+
+---
+
+# 04. Load the Parquet dataset into a Ray Dataset
+
+# Read the Parquet file → creates a distributed Ray Dataset
+train_ds = ray.data.read_parquet("/mnt/cluster_storage/cifar10.parquet")
+
+
+---
+
+# 05. Define preprocessing transform for Ray Data
+
+def transform_images(row: dict):
+    # Convert numpy array to a PIL image, then apply TorchVision transforms
+    transform = Compose([
+        ToTensor(),              # convert to tensor
+        Normalize((0.5,), (0.5,)) # normalize to [-1, 1]
+    ])
+
+    # Ensure image is in uint8 before conversion
+    image_arr = np.array(row["image"], dtype=np.uint8)
+
+    # Apply transforms and replace the "image" field with tensor
+    row["image"] = transform(Image.fromarray(image_arr))
+    return row
+
+---
+
+# 06. Apply the preprocessing transform across the Ray Dataset
+
+# Run transform_images() on each row (parallelized across cluster workers)
+train_ds = train_ds.map(transform_images)
+
+---
+
+# 07. Configure TorchTrainer with Ray Data integration
+
+# Wrap Ray Dataset in a dict → accessible as "train" inside the training loop
+datasets = {"train": train_ds}
+
+trainer = TorchTrainer(
+    train_loop_ray_train_ray_data,  # training loop consuming Ray Data
+    train_loop_config={             # hyperparameters
+        "num_epochs": 1,
+        "global_batch_size": 512,
+    },
+    scaling_config=scaling_config,  # number of workers + GPU/CPU resources
+    run_config=RunConfig(
+        storage_path=storage_path, 
+        name="dist-cifar-res18-ray-data"
+    ),                              # where to store checkpoints/logs
+    datasets=datasets,              # provide Ray Dataset shards to workers
+)
+
+---
+
+# 08. Start the distributed training job with Ray Data integration
+
+# Launches the training loop across all workers
+# - Streams preprocessed Ray Dataset batches into each worker
+# - Reports metrics and checkpoints to cluster storage
+trainer.fit()
+
+---
+
+# 01. Training loop with checkpoint loading for fault tolerance
+
+def train_loop_ray_train_with_checkpoint_loading(config: dict):
+    # Same setup as before: loss, model, optimizer
+    criterion = CrossEntropyLoss()
+    model = load_model_ray_train()
+    optimizer = Adam(model.parameters(), lr=1e-3)
+
+    # Same data loader logic as before
+    global_batch_size = config["global_batch_size"]
+    batch_size = global_batch_size // ray.train.get_context().get_world_size()
+    data_loader = build_data_loader_ray_train_ray_data(batch_size=batch_size)
+
+    # Default: start at epoch 0 unless a checkpoint is available
+    start_epoch = 0
+
+    # Attempt to load from latest checkpoint
+    checkpoint = ray.train.get_checkpoint()
+    if checkpoint:
+        # Continue training from a previous checkpoint
+        with checkpoint.as_directory() as ckpt_dir:
+            # Restore model + optimizer state
+            model_state_dict = torch.load(
+                os.path.join(ckpt_dir, "model.pt"),
+            )
+            # Load the model and optimizer state
+            model.module.load_state_dict(model_state_dict)
+            optimizer.load_state_dict(
+                torch.load(os.path.join(ckpt_dir, "optimizer.pt"))
+            )
+
+            # Resume from last epoch + 1
+            start_epoch = (
+                torch.load(os.path.join(ckpt_dir, "extra_state.pt"))["epoch"] + 1
+            )
+
+    # Same training loop as before except it starts at a parameterized start_epoch
+    for epoch in range(start_epoch, config["num_epochs"]):
+        for batch in data_loader:
+            outputs = model(batch["image"])
+            loss = criterion(outputs, batch["label"])
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+        # Report metrics and save model + optimizer + epoch state
+        metrics = print_metrics_ray_train(loss,  epoch)
+
+        # We now save the optimizer and epoch state in addition to the model
+        save_checkpoint_and_metrics_ray_train_with_extra_state(
+            model, metrics, optimizer, epoch
+        )
+
+---
+
+# 02. Save checkpoint with model, optimizer, and epoch state
+
+def save_checkpoint_and_metrics_ray_train_with_extra_state(
+    model: torch.nn.Module,
+    metrics: dict[str, float],
+    optimizer: torch.optim.Optimizer,
+    epoch: int,
+) -> None:
+
+    with tempfile.TemporaryDirectory() as temp_checkpoint_dir:
+        checkpoint = None
+        # Only rank-0 worker saves files to disk
+        if ray.train.get_context().get_world_rank() == 0:
+                # Save all state required for full recovery
+                torch.save(
+                    model.module.state_dict(),  # unwrap DDP before saving
+                    os.path.join(temp_checkpoint_dir, "model.pt"),
+                )
+                torch.save(
+                    optimizer.state_dict(),     # include optimizer state
+                    os.path.join(temp_checkpoint_dir, "optimizer.pt"),
+                )
+                torch.save(
+                    {"epoch": epoch},           # store last completed epoch
+                    os.path.join(temp_checkpoint_dir, "extra_state.pt"),
+                )
+                # Package into a Ray checkpoint
+                checkpoint = ray.train.Checkpoint.from_directory(temp_checkpoint_dir)
+        
+        # Report metrics and attach checkpoint (only rank-0 attaches checkpoint)
+        ray.train.report(  
+            metrics,  
+            checkpoint=checkpoint,
+            )    
+
+---
+
+# 03. Configure TorchTrainer with fault-tolerance enabled
+
+# Allow up to 3 automatic retries if workers fail
+failure_config = ray.train.FailureConfig(max_failures=3)
+
+experiment_name = "fault-tolerant-cifar-vit"
+
+trainer = TorchTrainer(
+    train_loop_per_worker=train_loop_ray_train_with_checkpoint_loading,  # fault-tolerant loop
+    train_loop_config={   # hyperparameters
+        "num_epochs": 1,
+        "global_batch_size": 512,
+    },
+    scaling_config=scaling_config,  # resource scaling as before
+    run_config=ray.train.RunConfig(
+        name="fault-tolerant-cifar-vit",
+        storage_path=storage_path,      # persistent checkpoint storage
+        failure_config=failure_config,  # enable automatic retries
+    ),
+    datasets=datasets,  # Ray Dataset shard for each worker
+)
+
+---
+
+# 04. Start the fault-tolerant training job
+
+# Launches training with checkpointing + automatic retries enabled
+# If workers fail, Ray will reload the latest checkpoint and resume
+trainer.fit()
+
+---
+
+# 05. Manually restore a trainer from the last checkpoint
+
+restored_trainer = TorchTrainer(
+    train_loop_per_worker=train_loop_ray_train_with_checkpoint_loading,  # loop supports checkpoint loading
+        train_loop_config={   # hyperparameters must match
+        "num_epochs": 1,
+        "global_batch_size": 512,
+    },
+    scaling_config=scaling_config,  # same resource setup as before
+    run_config=ray.train.RunConfig(
+        name="fault-tolerant-cifar-vit",  # must match previous run name
+        storage_path=storage_path,       # path where checkpoints are saved
+        failure_config=failure_config,   # still allow retries
+    ),
+    datasets=datasets,  # same dataset as before
+)
+
+---
+
+# 06. Resume training from the last checkpoint
+
+# Fit the restored trainer → continues from last saved epoch
+# If all epochs are already complete, training ends immediately
+result = restored_trainer.fit()
+
+# Display final training results (metrics, checkpoints, etc.)
+result
+
+---
+
+# 07. Cleanup Cluster Storage
+
+# Paths to remove → include MNIST data, training outputs, and cifar10.parquet
+paths_to_delete = [
+    "/mnt/cluster_storage/MNIST",
+    "/mnt/cluster_storage/training",
+    "/mnt/cluster_storage/cifar10.parquet",
+]
+
+for path in paths_to_delete:
+    if os.path.exists(path):
+        # Handle directories vs. files
+        if os.path.isdir(path):
+            shutil.rmtree(path)       # recursively delete directory
+        else:
+            os.remove(path)           # delete single file
+        print(f"Deleted: {path}")
+    else:
+        print(f"Not found: {path}")
+
+---
+
+=== ray_examples/04a_Intro_Ray_Data_Industry_Landscape.ipynb ===
+=== ray_examples/00_Intro_Ray_Core_Basics.ipynb ===
+import os
+import random
+import sys
+import time
+
+import numpy as np
+import ray
+
+---
+
+def add(a, b):
+    return a + b
+
+add
+
+---
+
+@ray.remote
+def remote_add(a, b):
+    return a + b
+
+remote_add
+
+---
+
+add(1, 2)
+
+---
+
+remote_add.remote(1, 2)
+
+---
+
+ref = remote_add.remote(1, 2)
+ref
+
+---
+
+ray.get(ref)
+
+---
+
+# Write your solution here
+
+---
+
+@ray.remote
+def expensive_square(x):
+    time.sleep(5)
+    return x**2
+
+---
+
+results = []
+for item in range(4):
+    output = ray.get(expensive_square.remote(item))
+    results.append(output)
+results
+
+---
+
+refs = []
+for j in range(4):
+    refs.append(expensive_square.remote(j))
+results = ray.get(refs)
+results
+
+---
+
+=== ray_examples/00a_Intro_Ray_Core_Advancement.ipynb ===
+import os
+import random
+import sys
+import time
+
+import numpy as np
+import ray
+
+---
+
+large_matrix = np.random.rand(1024, 1024, 1024//8) # approx. 1 GB
+size_in_bytes = sys.getsizeof(large_matrix)
+
+print(f"large_matrix has: {size_in_bytes/1024/1024/1024:.2f} GB")
+
+---
+
+obj_ref = ray.put(large_matrix)
+obj_ref
+
+---
+
+large_mat_from_object_store = ray.get(obj_ref)
+
+---
+
+np.array_equal(large_mat_from_object_store, large_matrix)
+
+---
+
+large_mat_from_object_store is large_matrix
+
+---
+
+@ray.remote
+def compute(x, y):
+    return int(np.matmul(x, y).sum())
+
+---
+
+mat1_ref = ray.put(np.random.rand(32, 32))
+mat2_ref = ray.put(np.random.rand(32, 32))
+
+---
+
+collection = []
+for i in range(10):
+    collection.append(compute.remote(mat1_ref, mat2_ref))
+
+results = ray.get(collection)
+results
+
+---
+
+@ray.remote
+def remote_add(a, b):
+    return a + b
+
+@ray.remote
+def expensive_square(x):
+    time.sleep(5)
+    return x**2
+
+# 1st task
+square_ref = expensive_square.remote(2)
+square_value = ray.get(square_ref)
+
+# 2nd task
+sum_ref = remote_add.remote(1, square_value)
+sum_value = ray.get(sum_ref)
+
+---
+
+square_ref = expensive_square.remote(2)
+sum_ref = remote_add.remote(1, square_ref)
+sum_value = ray.get(sum_ref)
+
+---
+
+ref = expensive_square.remote(1)
+out_ref = remote_add.remote([ref], [ref])
+ray.get(out_ref) 
+
+---
+
+@ray.remote
+def incorrect_square(x: int, prob: float) -> int:
+    # Simulate potential failures
+    if random.random() < prob:  # % chance of failure
+        raise ValueError("Random failure")
+    return x**2
+
+---
+
+try:
+    ray.get([incorrect_square.remote(x=4, prob=0.5) for _ in range(10)])
+except ray.exceptions.RayTaskError:
+    print("At least one of the tasks failed", flush=True)
+
+---
+
+@ray.remote(retry_exceptions=[ValueError])
+def correct_square(x: int, prob: float) -> int:
+    # Simulate potential failures
+    if random.random() < prob:  # % chance of failure
+        raise ValueError("Random failure")
+
+    return x**2
+
+---
+
+correct_square_mod = correct_square.options(
+    retry_exceptions=[ValueError], max_retries=10,
+)
+
+---
+
+try:
+    outputs = ray.get([correct_square_mod.remote(x=4, prob=0.5) for _ in range(10)])
+except ray.exceptions.RayTaskError:
+    print("At least one of the tasks failed", flush=True)
+
+outputs
+
+---
+
+@ray.remote(runtime_env={"env_vars": {"MY_CUSTOM_ENV": "prod"}})
+def f():
+    env = os.environ["MY_CUSTOM_ENV"]
+    return f"My custom env is {env}"
+
+---
+
+ray.get(f.remote())
+
+---
+
+@ray.remote(num_cpus=1)
+def remote_add(a, b):
+    return a + b
+
+---
+
+@ray.remote(num_cpus=1)
+def mm(n: int = 4000):
+    A = np.random.rand(n, n)
+    B = np.random.rand(n, n)
+
+    # Time the dot product
+    start = time.time()
+    C = np.dot(A, B)
+    end = time.time()
+    print(f"Took {end - start}s")
+    
+ray.get(mm.options(runtime_env={"env_vars": {"OMP_NUM_THREADS": "1"}}).remote())
+ray.get(mm.options(runtime_env={"env_vars": {"OMP_NUM_THREADS": "8"}}).remote())
+
+---
+
+ray.available_resources()
+
+---
+
+@ray.remote(num_cpus=0.5)
+def remote_add(a, b):
+    return a + b
+
+---
+
+ref = remote_add.remote(2, 3)
+ref
+
+---
+
+ray.get(ref)
+
+---
+
+@ray.remote
+def main():
+    square_ref_1 = expensive_square.remote(1)
+    square_ref_2 = expensive_square.remote(2)
+    add_ref = remote_add.remote(square_ref_1, square_ref_2)
+    return ray.get(add_ref)
+
+---
+
+ray.get(main.remote())
+
+---
+
+@ray.remote
+def expensive_square(x):
+    time.sleep(np.random.randint(1, 10))
+    return x**2
+
+---
+
+expensive_compute = []
+
+for i in range(15):
+    expensive_compute.append(expensive_square.remote(i))
+
+expensive_compute
+
+---
+
+ready_refs, not_ready_refs = ray.wait(expensive_compute) # wait for next object ref that is ready
+
+# process new item as soon as it becomes available
+while not_ready_refs:
+    print(f"{ready_refs[0]} is ready; result: {ray.get(ready_refs[0])}")
+    print(f"{len(not_ready_refs)} items not ready... \n")
+
+    ready_refs, not_ready_refs = ray.wait(not_ready_refs) # wait for next item
+
+    assert len(ready_refs) == 1, f"len(ready_refs) should be 1, got {len(ready_refs)} instead"
+
+print(f"I'm the last item: {ready_refs[0]}; result: {ray.get(ready_refs[0])}")
+
+---
+
+expensive_compute = []
+
+for i in range(15):
+    expensive_compute.append(expensive_square.remote(i))
+
+expensive_compute
+
+---
+
+BATCH_SIZE = 3
+
+ready_refs, not_ready_refs = ray.wait(expensive_compute, num_returns=BATCH_SIZE)  # wait for BATCH_SIZE object refs
+
+# process new item as soon as it becomes available
+while not_ready_refs:
+    print(f"{ready_refs} are ready; results: {ray.get(ready_refs)}")
+    print(f"{len(not_ready_refs)} items not ready... \n")
+    ready_refs, not_ready_refs = ray.wait(not_ready_refs, num_returns=BATCH_SIZE)  # wait for BATCH_SIZE object refs
+
+print(f"Last batch {ready_refs}; result: {ray.get(ready_refs)}")
+
+---
+
+@ray.remote
+class Accounting:
+    def __init__(self):
+        self.total = 0
+    
+    def add(self, amount):
+        self.total += amount
+        
+    def remove(self, amount):
+        self.total -= amount
+        
+    def total(self):
+        return self.total
+
+---
+
+acc = Accounting.remote()
+
+---
+
+acc.total.remote()
+
+---
+
+ray.get(acc.total.remote())
+
+---
+
+acc.add.remote(100)
+
+---
+
+acc.remove.remote(10)
+
+---
+
+ray.get(acc.total.remote())
+
+---
+
+# Write your solution here
+
+---
+
+=== ray_examples/03_Intro_Ray_Tune.ipynb ===
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from torchvision.datasets import MNIST
+from torchvision.transforms import Compose, ToTensor, Normalize
+from torchvision.models import resnet18
+from torch.utils.data import DataLoader
+from torch.optim import Adam
+from torch.nn import CrossEntropyLoss
+
+import ray
+from ray import tune
+from ray.tune.search import optuna
+
+---
+
+def build_data_loader(batch_size: int) -> torch.utils.data.DataLoader:
+    transform = Compose([ToTensor(), Normalize((0.5,), (0.5,))])
+    train_data = MNIST(root="./data", train=True, download=True, transform=transform)
+    data_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True, drop_last=True)
+    return data_loader
+
+---
+
+fig, axs = plt.subplots(1, 10, figsize=(20, 2))
+
+data_loader = build_data_loader(batch_size=10)
+
+for (images, labels) in data_loader:
+    
+    for i, (image, label) in enumerate(zip(images, labels)):
+        axs[i].imshow(image.squeeze(), cmap="gray")
+        axs[i].set_title(label.item())
+        axs[i].axis("off")
+    break
+
+---
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+
+---
+
+def train_loop_torch(num_epochs: int = 2, batch_size: int = 128, lr: float = 1e-5):
+    criterion = CrossEntropyLoss()
+
+    model = resnet18()
+    model.conv1 = torch.nn.Conv2d(
+        1, 64, kernel_size=(7, 7), stride=(2, 2), padding=(3, 3), bias=False
+    )
+    model.to(device)
+    data_loader = build_data_loader(batch_size)
+    optimizer = Adam(model.parameters(), lr=lr)
+
+    for epoch in range(num_epochs):
+        for images, labels in data_loader:
+            images, labels = images.to(device), labels.to(device)
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+        # Report the metrics
+        print(f"Epoch {epoch}, Loss: {loss}")
+
+---
+
+@ray.remote(num_gpus=2)
+def fit_model():
+    train_loop_torch(num_epochs=2)
+    
+ray.get(fit_model.remote())
+
+---
+
+def my_simple_model(distance: np.ndarray, a: float) -> np.ndarray:
+    return distance * a
+
+# Step 1: Define the training function
+def train_my_simple_model(config: dict[str, Any]) -> None: # Expected function signature for Ray Tune
+    distances = np.array([0.1, 0.2, 0.3, 0.4, 0.5])
+    total_amts = distances * 10
+    
+    a = config["a"]
+    predictions = my_simple_model(distances, a)
+    rmse = np.sqrt(np.mean((total_amts - predictions) ** 2))
+
+    tune.report({"rmse": rmse}) # This is how we report the metric to Ray Tune
+
+---
+
+# Step 2: Set up the Tuner
+tuner = tune.Tuner(
+    trainable=train_my_simple_model,  # Training function or class to be tuned
+    param_space={
+        "a": tune.randint(0, 20),  # Hyperparameter: a
+    },
+    tune_config=tune.TuneConfig(
+        metric="rmse",  # Metric to optimize (minimize)
+        mode="min",     # Minimize the metric
+        num_samples=5,  # Number of samples to try
+    ),
+)
+
+# Step 3: Run the Tuner and get the results
+results = tuner.fit()
+
+---
+
+# Step 4: Get the best result
+best_result = results.get_best_result()
+best_result
+
+---
+
+best_result.config
+
+---
+
+tuner = tune.Tuner(
+    # This is how to specify resources for your trainable function
+    trainable=tune.with_resources(train_my_simple_model, {"cpu": 1}),
+    param_space={"a": tune.randint(0, 20)},
+    tune_config=tune.TuneConfig(
+        mode="min",
+        metric="rmse",
+        num_samples=5, 
+        # This search algorithm is a basic variation (i.e random/grid search) based on parameter space
+        search_alg=tune.search.BasicVariantGenerator(), 
+        # This scheduler is very simple: no early stopping, just run all trials in submission order
+        scheduler=tune.schedulers.FIFOScheduler(), 
+    ),
+)
+results = tuner.fit()
+
+---
+
+# Write your code here
+
+
+---
+
+def train_pytorch(config): # we change the function so it accepts a config dictionary
+    criterion = CrossEntropyLoss()
+
+    model = resnet18()
+    model.conv1 = torch.nn.Conv2d(
+        1, 64, kernel_size=(7, 7), stride=(2, 2), padding=(3, 3), bias=False
+    )
+    model.to(device)
+
+    optimizer = Adam(model.parameters(), lr=config["lr"])
+    transform = Compose([ToTensor(), Normalize((0.5,), (0.5,))])
+    train_data = MNIST(root="./data", train=True, download=True, transform=transform)
+    # Limit the dataset to 500 samples for faster training
+    train_data = torch.utils.data.Subset(train_data, range(500))
+    data_loader = DataLoader(train_data, batch_size=config["batch_size"], shuffle=True, drop_last=True)
+
+    for epoch in range(config["num_epochs"]):
+        for images, labels in data_loader:
+            images, labels = images.to(device), labels.to(device)
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+        # Report the metrics using tune.report instead of print
+        tune.report({"loss": loss.item()})
+
+---
+
+tuner = tune.Tuner(
+    tune.with_resources(train_pytorch, {"gpu": 1}), # we will dedicate 1 GPU to each trial
+    param_space={
+        "num_epochs": 1,
+        "batch_size": 128,
+        "lr": tune.loguniform(1e-4, 1e-1),
+    },
+    tune_config=tune.TuneConfig(
+        mode="min",
+        metric="loss",
+        num_samples=2,
+        search_alg=tune.search.BasicVariantGenerator(),
+        scheduler=tune.schedulers.FIFOScheduler(),
+    ),
+)
+
+results = tuner.fit()
+
+---
+
+best_result = results.get_best_result()
+best_result.config
+
+---
+
+# Run this cell for file cleanup 
+!rm -rf ./data
+
+---
+
+=== ray_examples/04b_Intro_Ray_Data_Structured.ipynb ===
+import ray
+import pandas as pd
+
+---
+
+COLUMNS = [
+    "trip_distance",
+    "passenger_count",
+    "PULocationID",
+    "DOLocationID",
+    "payment_type",
+    "tolls_amount",
+    "tip_amount",
+    "total_amount",
+]
+
+DATA_PATH = "s3://anyscale-public-materials/nyc-taxi-cab"
+
+---
+
+df = pd.read_parquet(
+    f"{DATA_PATH}/yellow_tripdata_2011-05.parquet",
+    columns=COLUMNS,
+)
+
+df.head()
+
+---
+
+df.memory_usage(deep=True).sum().sum() / 1024**2
+
+---
+
+!aws s3 ls s3://anyscale-public-materials/nyc-taxi-cab/ --human-readable | wc -l
+
+---
+
+ds = ray.data.read_parquet(
+    DATA_PATH,
+    columns=COLUMNS,
+)
+
+---
+
+ds
+
+---
+
+def adjust_total_amount(df: pd.DataFrame) -> pd.DataFrame:
+    df["adjusted_total_amount"] = df["total_amount"] - df["tip_amount"]
+    return df
+
+df = adjust_total_amount(df)
+
+---
+
+ds_adjusted = ds.map_batches(adjust_total_amount, batch_format="pandas")
+
+---
+
+def compute_tip_percentage(df: pd.DataFrame) -> pd.DataFrame:
+    df["tip_percentage"] = df["tip_amount"] / df["total_amount"]
+    return df
+
+df = compute_tip_percentage(df)
+
+---
+
+ds_tip = ds_adjusted.map_batches(compute_tip_percentage, batch_format="pandas", batch_size=1024)
+
+---
+
+ds.take_batch()
+
+---
+
+ds_tip.take_batch()
+
+---
+
+storage_folder = '/mnt/cluster_storage' # Modify this path to your local folder if it runs on your local environment
+
+---
+
+df.to_parquet(f"{storage_folder}/adjusted_data.parquet")
+
+---
+
+!ls -lh {storage_folder}/adjusted_data.parquet
+
+---
+
+!rm -rf /mnt/cluster_storage/adjusted_data_ray/ # let's remove the directory if it exists
+ds_limited = ds_adjusted.limit(df.shape[0]) # we limit to avoid writing too much data
+ds_limited.write_parquet(f"{storage_folder}/adjusted_data_ray/")
+
+---
+
+!ls -lh {storage_folder}/adjusted_data_ray/
+
+---
+
+ds_file_shuffled = ray.data.read_parquet(DATA_PATH, columns=COLUMNS, shuffle="files")
+
+---
+
+ds_file_shuffled
+
+---
+
+ds = (
+    ray.data.read_parquet(
+        "s3://anyscale-public-materials/nyc-taxi-cab/yellow_tripdata_2011-05.parquet",
+        columns=COLUMNS,
+    )
+)
+
+---
+
+ds_block_based_shuffle = ds.randomize_block_order()
+ds_block_based_shuffle.to_pandas()
+
+---
+
+ds_row_based_shuffle = ds.random_shuffle()
+
+---
+
+ds_row_based_shuffle.to_pandas()
+
+---
+
+df.groupby("payment_type")["trip_distance"].mean()
+
+---
+
+num_cpus = 8
+ds.repartition(num_cpus).groupby("payment_type").mean("trip_distance").to_pandas()
+
+---
+
+# Run this cell for file cleanup 
+!rm {storage_folder}/adjusted_data.parquet
+!rm -rf {storage_folder}/adjusted_data_ray/
+
+---
+
