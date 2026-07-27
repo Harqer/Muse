@@ -1,6 +1,6 @@
 torch
 torchaudio
-ray[train]==2.40.0
+ray[train]==2.56.0
 transformers
 peft
 accelerate
